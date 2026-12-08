@@ -2926,6 +2926,18 @@ async function swPlayers(dg) {
     rows.push([pos, `${nm} (${d.draftableId})`, nm, d.draftableId, rp, d.salary, `${gm[1]}@${gm[2]} ${et(c.startTime)}`, d.teamAbbreviation, avg, st].map(q).join(',')); }
   return { csv: rows.join('\n'), label: `${games.size} games · DraftKings draft group ${dg}` };
 }
+// projected ownership (any CSV with a name column and an ownership column): fills everyone else's LOCKED late-game slots
+// with real projected ownership instead of the sim's estimate, so early-window sweats are closer before the late games lock in
+function swOwnership(txt, name) {
+  const rows = SL.parseCSV(txt.replace(/^\uFEFF/, '')); if (!rows.length) return false; const h = rows[0].map((x) => x.trim().toLowerCase());
+  const iN = h.findIndex((x) => x === 'name' || x === 'player' || x.includes('name')); let iO = h.findIndex((x) => x.includes('own') && !x.includes('cpt') && !x.includes('capt')); if (iO < 0) iO = h.findIndex((x) => x.includes('own'));
+  if (iN < 0 || iO < 0) return false; const vals = [];
+  for (const r of rows.slice(1)) { const nm = SL.norm(r[iN] || ''); const v = parseFloat(String(r[iO]).replace('%', '')); if (nm && !isNaN(v)) vals.push([nm, v]); }
+  if (!vals.length) return false; const pctScale = vals.some(([, v]) => v > 1.5) || rows.slice(1).some((r) => /%/.test(r[iO] || ''));
+  ST.own = new Map(vals.map(([nm, v]) => [nm, pctScale ? v / 100 : v])); ST.ownLabel = name; ST.cm = null;
+  if (ST.players.length) applyOwnership(); return true;
+}
+const swOwnNote = () => { if (!ST.own || !ST.players.length) return ''; const hit = ST.players.filter((p) => p.own != null).length; return `Projected ownership from ${ST.ownLabel}: ${hit} of ${ST.players.length} players matched. Everyone else's LOCKED late-game slots are filled by it.`; };
 function swStatus(t) { const el = $('#swStatus'); if (el) el.textContent = t; }
 const swCids = () => new Set([...swIds($('#swLinks') ? $('#swLinks').value : ''), ...SW.files.keys()]);
 async function swProcess() {
@@ -2946,6 +2958,7 @@ async function swProcess() {
       try { const txt = await readUpload(f.file); const N = lcParseStandings(txt, f.name); if (!N) { toast(`${f.name}: not a DraftKings contest standings file`); SW.files.delete(cid); continue; }
         N.cid = cid; N.t = f.t; const cur = (ST.lcStand || []).filter((x) => x.cid !== cid); cur.push(N); ST.lcStand = cur; changed = true; } catch (e) { toast(`${f.name}: ${e.message}`); } }
     if (SW.entries && SW.entries !== SW.entriesDone) { loadEntries(SW.entries.txt, SW.entries.name); SW.entriesDone = SW.entries; changed = true; }
+    if (SW.ownNew) { SW.ownNew = false; if (ST.own && ST.players.length) { applyOwnership(); (ST.lcStand || []).forEach((C) => { C.rkey = null; }); changed = true; } }
     const C0 = ST.lcStand || []; C0.forEach(lcResolve); if (changed) ST.lcSimR = null;
     renderSweat(); renderLiveClassic();
     const n = C0.length, mine = C0.reduce((a, C) => a + (C.nMine || 0), 0), myImp = C0.reduce((a, C) => a + (C.myImp || 0), 0);
@@ -2965,7 +2978,7 @@ function renderSweat() {
       <td class="n">${(x.entries || (C && C.total) || 0).toLocaleString() || '-'}</td><td class="n">${x.tiers && x.tiers.length ? x.tiers[x.tiers.length - 1][1].toLocaleString() + ' paid' : '<span class="muted">projected</span>'}</td>
       <td>${C ? `<span class="chip ok">loaded ${C.at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>${C.nImp ? ` <span class="small muted">${C.nImp.toLocaleString()} with late players hidden</span>` : ''}${C.unk && C.unk.size ? ` <span class="small muted">${C.unk.size} names not matched</span>` : ''}` : '<span class="small" style="color:var(--bad)">drop its standings .zip</span>'}</td>
       <td class="n">${C ? (C.nMine || '<span style="color:var(--bad)">0</span>') : '-'}</td></tr>`; }).join('');
-  el.innerHTML = rows ? `<div class="tw" style="border:0;margin-top:10px"><table class="nosort"><thead><tr><th>Contest</th><th class="n">Fee</th><th class="n">Entries</th><th class="n">Payouts</th><th>Standings</th><th class="n">Yours</th></tr></thead><tbody>${rows}</tbody></table></div>` : '';
+  const on = swOwnNote(); el.innerHTML = (on ? `<p class="small muted" style="margin-top:6px">${esc(on)}</p>` : '') + (rows ? `<div class="tw" style="border:0;margin-top:10px"><table class="nosort"><thead><tr><th>Contest</th><th class="n">Fee</th><th class="n">Entries</th><th class="n">Payouts</th><th>Standings</th><th class="n">Yours</th></tr></thead><tbody>${rows}</tbody></table></div>` : '');
   const hdr = $('#swSlate'); if (hdr) hdr.textContent = ST.games.length && (SW.dg || SW.csv) ? `${ST.games.length} games` : '';
 }
 /* one screen at a time: every section of the live view belongs to a tab */
@@ -2996,7 +3009,7 @@ function sweatBoot() {
     <nav class="swtabs" id="swTabs" role="tablist">${SW_TABS.map(([k, l]) => `<button role="tab" data-swt="${k}">${l}</button>`).join('')}</nav><p class="note" id="swWait" style="display:none;margin-top:10px"></p>
     <div id="swSetup"><div class="row" style="gap:16px;align-items:flex-start;flex-wrap:wrap;margin-top:8px">
       <label class="small" style="display:flex;flex-direction:column;gap:4px">DraftKings username<input id="swUser" type="text" value="${esc(store.get('dkUser', '') || '')}" placeholder="username" style="width:200px"></label>
-      <div class="drop" id="swDrop" role="button" tabindex="0" style="flex:1;min-width:300px;padding:22px"><b style="font-size:17px">Drop your contest standings (.zip)</b><span class="small muted">One file per contest, straight from DraftKings (contest page, Export standings, after lock). Fee, payouts and players load from the contest number in the file name. Players in games that have not kicked off show as LOCKED in DraftKings' file: drop a fresh download after each kickoff window, or drop your DKEntries file too so your own lineups are exact.</span><input type="file" id="swFile" accept=".zip,.csv" multiple hidden></div></div>
+      <div class="drop" id="swDrop" role="button" tabindex="0" style="flex:1;min-width:300px;padding:22px"><b style="font-size:17px">Drop your contest standings (.zip)</b><span class="small muted">One file per contest, straight from DraftKings (contest page, Export standings, after lock). Fee, payouts and players load from the contest number in the file name. Players in games that have not kicked off show as LOCKED in DraftKings' file: drop a fresh download after each kickoff window, or drop your DKEntries file too so your own lineups are exact. Drop a projected ownership CSV (Name and ownership columns) to fill everyone else's hidden players by it.</span><input type="file" id="swFile" accept=".zip,.csv" multiple hidden></div></div>
     <details style="margin-top:8px" ${(store.get('swLinks', '') || '').trim() ? 'open' : ''}><summary class="small muted">Before lock? Paste contest links to load the slate and run the pregame sim early (optional)</summary>
       <textarea id="swLinks" rows="2" placeholder="https://www.draftkings.com/draft/contest/196403751" style="width:100%;margin-top:6px">${esc(store.get('swLinks', '') || '')}</textarea></details>
     <p class="small" id="swStatus" style="margin-top:8px"></p><div id="swContests"></div></div>`;
@@ -3014,6 +3027,7 @@ function sweatBoot() {
     for (const f of files) { let txt = ''; try { txt = await readUpload(f); } catch (e) { toast(`${f.name}: ${e.message}`); continue; } const head = txt.slice(0, 400);
       if (/Entry ID/i.test(head) && /Contest ID/i.test(head)) { SW.entries = { txt, name: f.name }; continue; } // DKEntries: your lineups exactly, LOCKED or not
       if (/Roster Position/i.test(head) && !/EntryId/i.test(head)) { if (loadCSV(txt, f.name)) { SW.csv = true; SW.dg = null; SW.ran = false; ST.lcStand = []; ST.lcSimR = null; } continue; } // salary CSV fallback
+      if (!/EntryId/i.test(head) && /own/i.test(head.split(/\r?\n/)[0] || '')) { if (swOwnership(txt, f.name)) { SW.ownNew = true; } else toast(`${f.name}: needs a Name column and an ownership column`); continue; }
       const cid = (/standings-(\d+)/i.exec(f.name) || /(\d{6,})/.exec(f.name) || [])[1]; if (!cid) { toast(`${f.name}: no contest number in the file name`); continue; } SW.files.set(cid, { file: f, name: f.name, t: Date.now() }); }
     go(); };
   fi.onchange = () => { const f = Array.from(fi.files); fi.value = ''; if (f.length) take(f); }; d.onclick = (e) => { if (e.target.tagName !== 'INPUT') fi.click(); };
